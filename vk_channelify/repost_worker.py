@@ -12,11 +12,19 @@ from sqlalchemy.orm import Session, sessionmaker
 from vk_channelify import metrics
 from vk_channelify.models import Channel
 from vk_channelify.models.disabled_channel import DisabledChannel
-from vk_channelify.vk_errors import VKError, VKWallAccessDeniedError
+from vk_channelify.vk_errors import (
+    VKAPIError,
+    VKConnectionError,
+    VKRequestError,
+    VKTimeoutError,
+    VKWallAccessDeniedError,
+    VKWallIdentificationError,
+)
 
 logger = structlog.get_logger(__name__)
 
 VK_API_TIMEOUT_SECONDS = 30
+VK_WALL_PAGE_SIZE = 10
 
 
 def run_worker(
@@ -88,7 +96,7 @@ async def run_worker_iteration_with_bot(vk_service_code: str, bot: telegram.Bot,
                 'vk_group_id': channel.vk_group_id,
             }
 
-            posts = fetch_group_posts(channel.vk_group_id, vk_service_code)
+            posts = fetch_group_posts(channel.vk_group_id, channel.last_vk_post_id, vk_service_code)
             posts_sent = 0
 
             for post in sorted(posts, key=lambda p: p['id']):
@@ -156,51 +164,96 @@ async def run_worker_iteration_with_bot(vk_service_code: str, bot: telegram.Bot,
             logger.warning('Telegram request timed out', error=str(e), **metrics_kwargs)
             metrics.repost_errors_total.labels(error_type='telegram_timeout', **metrics_kwargs).inc()
 
-        except requests.Timeout as e:
+        except VKTimeoutError as e:
             logger.warning('VK request timed out', error=str(e), **metrics_kwargs)
             metrics.repost_errors_total.labels(error_type='vk_timeout', **metrics_kwargs).inc()
-            raise
 
-        except requests.ConnectionError as e:
+        except VKConnectionError as e:
             logger.warning('VK connection failed', error=str(e), **metrics_kwargs)
             metrics.repost_errors_total.labels(error_type='vk_connection_error', **metrics_kwargs).inc()
-            raise
 
-        except requests.RequestException as e:
+        except VKRequestError as e:
             logger.warning('VK request failed', error=str(e), **metrics_kwargs)
             metrics.repost_errors_total.labels(error_type='vk_request_error', **metrics_kwargs).inc()
-            raise
+
+        except VKWallIdentificationError as e:
+            logger.warning('VK wall could not be identified', error=str(e), **metrics_kwargs)
+            metrics.repost_errors_total.labels(error_type='vk_wall_unidentified', **metrics_kwargs).inc()
 
         except VKWallAccessDeniedError as e:
             logger.warning('VK wall unavailable', error=str(e), **metrics_kwargs)
             metrics.repost_errors_total.labels(error_type='vk_wall_access_denied', **metrics_kwargs).inc()
             await disable_channel(channel, db, bot, reason='vk_wall_unavailable')
 
-        except VKError as e:
+        except VKAPIError as e:
             logger.warning('VK API error', error=str(e), **metrics_kwargs)
             metrics.repost_errors_total.labels(error_type='vk_api_error', **metrics_kwargs).inc()
             raise
 
 
-def fetch_group_posts(group: str, vk_service_code: str) -> list[dict[str, Any]]:
+def fetch_group_posts(group: str, last_post_id: int, vk_service_code: str) -> list[dict[str, Any]]:
+    group_id = extract_group_id_if_has(group)
+    # Use the numeric ID for club/public addresses. When None, send the address as domain.
+    request_owner_id: int | None = -int(group_id) if group_id is not None else None
+    # Filter returned posts by the wall owner's ID. Resolve it from the response if still unknown.
+    owner_id: int | None = request_owner_id
+    if group.lower().startswith('id') and group[2:].isascii() and group[2:].isdigit():
+        owner_id = int(group[2:])
+
+    posts: dict[int, dict[str, Any]] = {}
+    offset = 0
+    while True:
+        wall = _fetch_wall_page(group, request_owner_id, offset, vk_service_code)
+        if owner_id is None:
+            owner_id = next(
+                (
+                    -int(g['id'])
+                    for g in wall.get('groups', [])
+                    if g.get('screen_name', '').casefold() == group.casefold()
+                ),
+                None,
+            )
+            if owner_id is None:
+                raise VKWallIdentificationError(f'Cannot identify VK wall for {group}')
+
+        items = wall['items']
+        own_posts = [post for post in items if post['owner_id'] == owner_id]
+        posts.update((post['id'], post) for post in own_posts if post['id'] > last_post_id)
+        # Without a saved position, keep the initial import to one page.
+        if last_post_id == 0 or len(items) < VK_WALL_PAGE_SIZE:
+            return list(posts.values())
+        # A pinned post can be older than the rest of the page.
+        if any(post['id'] <= last_post_id and not post.get('is_pinned') for post in own_posts):
+            return list(posts.values())
+        offset += len(items)
+
+
+def _fetch_wall_page(group: str, owner_id: int | None, offset: int, vk_service_code: str) -> dict[str, Any]:
     time.sleep(0.35)
 
-    group_id = extract_group_id_if_has(group)
-
-    is_group_domain_passed = group_id is None
-    if is_group_domain_passed:
-        url = f'https://api.vk.ru/method/wall.get?domain={group}&count=10&extended=1&access_token={vk_service_code}&v=5.131'
+    params = {
+        'count': VK_WALL_PAGE_SIZE,
+        'offset': offset,
+        'extended': 1,
+        'access_token': vk_service_code,
+        'v': '5.131',
+    }
+    if owner_id is None:
+        params['domain'] = group
     else:
-        url = f'https://api.vk.ru/method/wall.get?owner_id=-{group_id}&count=10&extended=1&access_token={vk_service_code}&v=5.131'
+        params['owner_id'] = owner_id
 
     try:
-        r = requests.get(url, timeout=VK_API_TIMEOUT_SECONDS)
+        r = requests.get('https://api.vk.ru/method/wall.get', params=params, timeout=VK_API_TIMEOUT_SECONDS)
         r.raise_for_status()
-    except requests.RequestException:
+        j = r.json()
+    except requests.RequestException as e:
         metrics.vk_api_requests_total.labels(method='wall.get', status='error', vk_group_id=group).inc()
-        raise
-
-    j = r.json()
+        if isinstance(e, requests.Timeout):
+            raise VKTimeoutError(str(e)) from e
+        if isinstance(e, requests.ConnectionError):
+            raise VKConnectionError(str(e)) from e
+        raise VKRequestError(str(e)) from e
 
     if 'response' not in j:
         logger.error('VK API returned an error', response=j, vk_group_id=group)
@@ -210,22 +263,11 @@ def fetch_group_posts(group: str, vk_service_code: str) -> list[dict[str, Any]]:
         if error_code in [15, 18, 19, 100]:
             raise VKWallAccessDeniedError(error_code, j['error']['error_msg'], j['error']['request_params'])
         else:
-            raise VKError(error_code, j['error']['error_msg'], j['error']['request_params'])
+            raise VKAPIError(error_code, j['error']['error_msg'], j['error']['request_params'])
 
     metrics.vk_api_requests_total.labels(method='wall.get', status='success', vk_group_id=group).inc()
 
-    if group_id is None:
-        group_id = next(
-            (str(g['id']) for g in j['response']['groups'] if g.get('screen_name', '').casefold() == group.casefold()),
-            None,
-        )
-        if group_id is None:
-            raise ValueError(f'Cannot identify VK wall for {group}')
-
-    owner_id = -int(group_id)
-    posts = [post for post in j['response']['items'] if post['owner_id'] == owner_id]
-
-    return posts
+    return j['response']
 
 
 def extract_group_id_if_has(group_name: str) -> str | None:

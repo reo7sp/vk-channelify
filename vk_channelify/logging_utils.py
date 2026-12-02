@@ -1,5 +1,6 @@
 import logging
 import sys
+from collections.abc import Iterable
 from typing import Any
 
 import structlog
@@ -26,7 +27,7 @@ class RedactSecrets:
         return value
 
 
-def configure_logging(*secrets: str | None) -> None:
+def configure_logging(*, secrets: Iterable[str | None] = ()) -> None:
     shared_processors = [
         structlog.stdlib.add_logger_name,
         structlog.stdlib.add_log_level,

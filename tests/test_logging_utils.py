@@ -33,7 +33,7 @@ def test_configures_structlog_and_standard_logging(
     original_level = root_logger.level
 
     try:
-        configure_logging('secret')
+        configure_logging(secrets=('secret',))
 
         structlog.get_logger('structured').info('request completed', token='secret')
         logging.getLogger('standard').warning('request failed: %s', 'secret')

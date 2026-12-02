@@ -7,7 +7,6 @@ import telegram
 from hamcrest import assert_that, equal_to, has_length, is_, none
 
 from vk_channelify.repost_worker import (
-    VK_API_TIMEOUT_SECONDS,
     disable_channel,
     extract_group_id_if_has,
     fetch_group_posts,
@@ -40,7 +39,11 @@ class TestRunWorkerIteration:
             {'id': 11, 'owner_id': -123, 'text': 'New post 1'},
             {'id': 12, 'owner_id': -123, 'text': 'New post 2'},
         ]
-        asyncio.run(run_worker_iteration_with_bot('vk_token', mock_bot, mock_db))
+        asyncio.run(
+            run_worker_iteration_with_bot(
+                vk_api_timeout_seconds=30, vk_wall_page_size=10, vk_service_code='vk_token', bot=mock_bot, db=mock_db
+            )
+        )
 
         assert_that(mock_bot.send_message.call_count, equal_to(2))
         assert_that(mock_channel.last_vk_post_id, equal_to(12))
@@ -53,21 +56,94 @@ class TestRunWorkerIteration:
         db = Mock()
         db.scalar.side_effect = [1, 0]
         db.scalars.return_value = [channel]
-        items = [{'id': post_id, 'owner_id': -123, 'text': 'Post'} for post_id in range(100, 90, -1)]
+        items = [{'id': post_id, 'owner_id': -123, 'text': 'Post'} for post_id in range(100, 95, -1)]
         response = Mock()
         response.json.return_value = {'response': {'count': 100, 'items': items}}
         mock_get.side_effect = [response]
 
-        asyncio.run(run_worker_iteration_with_bot('vk_token', bot, db))
+        asyncio.run(
+            run_worker_iteration_with_bot(
+                vk_api_timeout_seconds=45, vk_wall_page_size=5, vk_service_code='vk_token', bot=bot, db=db
+            )
+        )
 
         mock_get.assert_called_once()
         assert mock_get.call_args.kwargs['params']['offset'] == 0
-        assert mock_get.call_args.kwargs['params']['count'] == 10
+        assert mock_get.call_args.kwargs['params']['count'] == 5
+        assert mock_get.call_args.kwargs['timeout'] == 45
         assert [call.args for call in bot.send_message.await_args_list] == [
-            (channel.channel_id, f'https://vk.ru/wall-123_{post_id}\n\nPost') for post_id in range(91, 101)
+            (channel.channel_id, f'https://vk.ru/wall-123_{post_id}\n\nPost') for post_id in range(96, 101)
         ]
         assert channel.last_vk_post_id == 100
-        assert db.commit.call_count == 10
+        assert db.commit.call_count == 5
+
+    @patch('vk_channelify.repost_worker.requests.get')
+    @patch('vk_channelify.repost_worker.time.sleep')
+    def test_iteration_shares_wall_pages_across_channels(self, mock_sleep: Mock, mock_get: Mock) -> None:
+        new_channel = Mock(channel_id='-1001', vk_group_id='public123', last_vk_post_id=0, hashtag_filter='#news')
+        existing_channel = Mock(channel_id='-1002', vk_group_id='public123', last_vk_post_id=8, hashtag_filter=None)
+        bot = Mock(send_message=AsyncMock())
+        db = Mock()
+        db.scalar.side_effect = [2, 0]
+        db.scalars.return_value = [new_channel, existing_channel]
+        mock_get.side_effect = [
+            Mock(
+                json=Mock(
+                    return_value={
+                        'response': {
+                            'items': [
+                                {'id': post_id, 'owner_id': -123, 'text': '#news' if post_id in (9, 20) else 'Post'}
+                                for post_id in post_ids
+                            ]
+                        }
+                    }
+                )
+            )
+            for post_ids in (range(20, 10, -1), range(10, 5, -1))
+        ]
+
+        asyncio.run(
+            run_worker_iteration_with_bot(
+                vk_api_timeout_seconds=30, vk_wall_page_size=10, vk_service_code='vk_token', bot=bot, db=db
+            )
+        )
+
+        assert [call.kwargs['params']['offset'] for call in mock_get.call_args_list] == [0, 10]
+        assert [call.args for call in bot.send_message.await_args_list] == [
+            (new_channel.channel_id, 'https://vk.ru/wall-123_20\n\n#news'),
+            (existing_channel.channel_id, 'https://vk.ru/wall-123_9\n\n#news'),
+            *[(existing_channel.channel_id, f'https://vk.ru/wall-123_{post_id}\n\nPost') for post_id in range(10, 20)],
+            (existing_channel.channel_id, 'https://vk.ru/wall-123_20\n\n#news'),
+        ]
+        assert new_channel.last_vk_post_id == existing_channel.last_vk_post_id == 20
+
+    @patch('vk_channelify.repost_worker.requests.get', side_effect=requests.Timeout)
+    @patch('vk_channelify.repost_worker.time.sleep')
+    def test_iteration_retries_shared_timeout_on_next_iteration(self, mock_sleep: Mock, mock_get: Mock) -> None:
+        channels = [
+            Mock(channel_id='-1001', vk_group_id='public123', last_vk_post_id=10),
+            Mock(channel_id='-1002', vk_group_id='public123', last_vk_post_id=15),
+        ]
+        bot = Mock(send_message=AsyncMock())
+        db = Mock()
+        db.scalar.side_effect = [2, 0, 2, 0]
+        db.scalars.return_value = channels
+
+        asyncio.run(
+            run_worker_iteration_with_bot(
+                vk_api_timeout_seconds=30, vk_wall_page_size=10, vk_service_code='vk_token', bot=bot, db=db
+            )
+        )
+        mock_get.assert_called_once()
+        asyncio.run(
+            run_worker_iteration_with_bot(
+                vk_api_timeout_seconds=30, vk_wall_page_size=10, vk_service_code='vk_token', bot=bot, db=db
+            )
+        )
+
+        assert mock_get.call_count == 2
+        assert [channel.last_vk_post_id for channel in channels] == [10, 15]
+        bot.send_message.assert_not_called()
 
     @pytest.mark.parametrize(
         'older_post_ids',
@@ -93,7 +169,11 @@ class TestRunWorkerIteration:
             responses.append(Mock(json=Mock(return_value={'response': {'items': items}})))
         mock_get.side_effect = responses
 
-        asyncio.run(run_worker_iteration_with_bot('vk_token', bot, db))
+        asyncio.run(
+            run_worker_iteration_with_bot(
+                vk_api_timeout_seconds=30, vk_wall_page_size=10, vk_service_code='vk_token', bot=bot, db=db
+            )
+        )
 
         assert [call.kwargs['params']['offset'] for call in mock_get.call_args_list] == [0, 10]
         assert [call.args for call in bot.send_message.await_args_list] == [
@@ -113,7 +193,11 @@ class TestRunWorkerIteration:
         mock_db.scalars.return_value = iter([mock_channel])
         mock_fetch.return_value = [{'id': 9, 'owner_id': -123, 'text': 'Old post'}]
 
-        asyncio.run(run_worker_iteration_with_bot('vk_token', mock_bot, mock_db))
+        asyncio.run(
+            run_worker_iteration_with_bot(
+                vk_api_timeout_seconds=30, vk_wall_page_size=10, vk_service_code='vk_token', bot=mock_bot, db=mock_db
+            )
+        )
 
         mock_bot.send_message.assert_not_called()
 
@@ -131,7 +215,11 @@ class TestRunWorkerIteration:
         mock_db.scalars.return_value = iter([mock_channel])
         mock_fetch.return_value = [{'id': 11, 'owner_id': -123, 'text': 'New post'}]
 
-        asyncio.run(run_worker_iteration_with_bot('vk_token', mock_bot, mock_db))
+        asyncio.run(
+            run_worker_iteration_with_bot(
+                vk_api_timeout_seconds=30, vk_wall_page_size=10, vk_service_code='vk_token', bot=mock_bot, db=mock_db
+            )
+        )
 
         mock_disable.assert_awaited_once_with(
             mock_channel,
@@ -149,11 +237,18 @@ class TestRunWorkerIteration:
             (VKWallIdentificationError('Cannot identify VK wall'), 'vk_wall_unidentified'),
         ],
     )
+    @patch('vk_channelify.repost_worker.HTTPXRequest')
     @patch('vk_channelify.repost_worker.telegram.Bot')
     @patch('vk_channelify.repost_worker.fetch_group_posts')
     @patch('vk_channelify.repost_worker.metrics')
     def test_iteration_continues_after_vk_source_error(
-        self, mock_metrics: Mock, mock_fetch: Mock, mock_bot_class: Mock, error: Exception, error_type: str
+        self,
+        mock_metrics: Mock,
+        mock_fetch: Mock,
+        mock_bot_class: Mock,
+        mock_request: Mock,
+        error: Exception,
+        error_type: str,
     ) -> None:
         mock_bot = Mock(send_message=AsyncMock())
         mock_bot_class.return_value.__aenter__ = AsyncMock(return_value=mock_bot)
@@ -165,8 +260,19 @@ class TestRunWorkerIteration:
         mock_db.scalars.return_value = iter([failed, healthy])
         mock_fetch.side_effect = [error, [{'id': 11, 'owner_id': -123, 'text': 'Post'}]]
 
-        asyncio.run(run_worker_iteration('vk_token', 'telegram_token', mock_db))
+        asyncio.run(
+            run_worker_iteration(
+                vk_api_timeout_seconds=30,
+                vk_wall_page_size=10,
+                vk_service_code='vk_token',
+                telegram_api_timeout_seconds=7,
+                telegram_token='telegram_token',
+                db=mock_db,
+            )
+        )
 
+        mock_request.assert_called_once_with(connect_timeout=7, write_timeout=7, read_timeout=7)
+        mock_bot_class.assert_called_once_with('telegram_token', request=mock_request.return_value)
         mock_bot.send_message.assert_awaited_once_with(healthy.channel_id, 'https://vk.ru/wall-123_11\n\nPost')
         mock_db.commit.assert_called_once_with()
         assert failed.last_vk_post_id == 10
@@ -191,7 +297,11 @@ class TestRunWorkerIteration:
         mock_db.scalars.return_value = iter([mock_channel])
         mock_fetch.return_value = [{'id': 11, 'owner_id': -123, 'text': 'Post'}]
 
-        asyncio.run(run_worker_iteration_with_bot('vk_token', mock_bot, mock_db))
+        asyncio.run(
+            run_worker_iteration_with_bot(
+                vk_api_timeout_seconds=30, vk_wall_page_size=10, vk_service_code='vk_token', bot=mock_bot, db=mock_db
+            )
+        )
 
         mock_metrics.repost_errors_total.labels.assert_called_once_with(
             error_type='telegram_timeout',
@@ -219,7 +329,11 @@ class TestRunWorkerIteration:
         mock_db.scalars.return_value = iter([mock_channel])
         mock_fetch.return_value = [{'id': 11, 'owner_id': -123, 'text': 'Post'}]
 
-        asyncio.run(run_worker_iteration_with_bot('vk_token', mock_bot, mock_db))
+        asyncio.run(
+            run_worker_iteration_with_bot(
+                vk_api_timeout_seconds=30, vk_wall_page_size=10, vk_service_code='vk_token', bot=mock_bot, db=mock_db
+            )
+        )
 
         mock_disable.assert_awaited_once_with(
             mock_channel,
@@ -251,7 +365,11 @@ class TestRunWorkerIteration:
         mock_db.scalars.return_value = iter([mock_channel])
         mock_fetch.side_effect = VKWallAccessDeniedError(15, 'Access denied', [])
 
-        asyncio.run(run_worker_iteration_with_bot('vk_token', mock_bot, mock_db))
+        asyncio.run(
+            run_worker_iteration_with_bot(
+                vk_api_timeout_seconds=30, vk_wall_page_size=10, vk_service_code='vk_token', bot=mock_bot, db=mock_db
+            )
+        )
 
         mock_disable.assert_awaited_once_with(
             mock_channel,
@@ -280,7 +398,11 @@ class TestRunWorkerIteration:
         mock_fetch.side_effect = VKAPIError(5, 'Authorization failed', [])
 
         with pytest.raises(VKAPIError) as raised:
-            asyncio.run(run_worker_iteration_with_bot('vk_token', Mock(), mock_db))
+            asyncio.run(
+                run_worker_iteration_with_bot(
+                    vk_api_timeout_seconds=30, vk_wall_page_size=10, vk_service_code='vk_token', bot=Mock(), db=mock_db
+                )
+            )
 
         assert_that(raised.value, is_(mock_fetch.side_effect))
 
@@ -308,7 +430,15 @@ class TestRunWorkerIteration:
         mock_fetch.return_value = [{'id': 11, 'owner_id': -123, 'text': 'Post'}]
 
         with pytest.raises(telegram.error.BadRequest) as raised:
-            asyncio.run(run_worker_iteration_with_bot('vk_token', mock_bot, mock_db))
+            asyncio.run(
+                run_worker_iteration_with_bot(
+                    vk_api_timeout_seconds=30,
+                    vk_wall_page_size=10,
+                    vk_service_code='vk_token',
+                    bot=mock_bot,
+                    db=mock_db,
+                )
+            )
 
         assert_that(raised.value, is_(mock_bot.send_message.side_effect))
 
@@ -335,7 +465,15 @@ class TestRunWorkerIteration:
         mock_fetch.return_value = [{'id': 11, 'owner_id': -123, 'text': 'Post'}]
 
         with pytest.raises(RuntimeError, match='DB Error'):
-            asyncio.run(run_worker_iteration_with_bot('vk_token', mock_bot, mock_db))
+            asyncio.run(
+                run_worker_iteration_with_bot(
+                    vk_api_timeout_seconds=30,
+                    vk_wall_page_size=10,
+                    vk_service_code='vk_token',
+                    bot=mock_bot,
+                    db=mock_db,
+                )
+            )
 
         mock_db.rollback.assert_called_once_with()
 
@@ -360,7 +498,7 @@ class TestFetchGroupPosts:
                 ],
             }
         }
-        posts = fetch_group_posts(group, 1744, 'test_token')
+        posts = fetch_group_posts(group, 1744, 30, 10, 'test_token', {})
         assert posts == [own_post]
         bot = Mock(send_message=AsyncMock())
         channel = Mock(channel_id='-1001742321064', vk_group_id=group, last_vk_post_id=1744, hashtag_filter=None)
@@ -368,7 +506,11 @@ class TestFetchGroupPosts:
         db.scalar.side_effect = [1, 0]
         db.scalars.return_value = [channel]
         with patch('vk_channelify.repost_worker.fetch_group_posts', return_value=posts):
-            asyncio.run(run_worker_iteration_with_bot('test_token', bot, db))
+            asyncio.run(
+                run_worker_iteration_with_bot(
+                    vk_api_timeout_seconds=30, vk_wall_page_size=10, vk_service_code='test_token', bot=bot, db=db
+                )
+            )
         assert channel.last_vk_post_id == 1748
         bot.send_message.assert_awaited_once()
 
@@ -382,7 +524,7 @@ class TestFetchGroupPosts:
             }
         }
         with pytest.raises(VKWallIdentificationError, match='Cannot identify VK wall'):
-            fetch_group_posts('timuraatacks', 0, 'test_token')
+            fetch_group_posts('timuraatacks', 0, 30, 10, 'test_token', {})
 
     @patch('vk_channelify.repost_worker.requests.get')
     @patch('vk_channelify.repost_worker.time.sleep')
@@ -392,7 +534,7 @@ class TestFetchGroupPosts:
             'response': {'items': [profile_post, {'id': 12, 'owner_id': -522473028}]},
         }
 
-        assert fetch_group_posts('id522473028', 0, 'test_token') == [profile_post]
+        assert fetch_group_posts('id522473028', 0, 30, 10, 'test_token', {}) == [profile_post]
         assert mock_get.call_args.kwargs['params']['domain'] == 'id522473028'
 
     @patch('vk_channelify.repost_worker.requests.get')
@@ -407,7 +549,7 @@ class TestFetchGroupPosts:
             )
         ]
 
-        posts = fetch_group_posts('public123', 10, 'test_token')
+        posts = fetch_group_posts('public123', 10, 30, 10, 'test_token', {})
 
         assert sorted(post['id'] for post in posts) == list(range(11, 23))
         assert [call.kwargs['params']['offset'] for call in mock_get.call_args_list] == [0, 10]
@@ -423,12 +565,12 @@ class TestFetchGroupPosts:
             }
         }
 
-        posts = fetch_group_posts('mygroup', 0, 'test_token')
+        posts = fetch_group_posts('mygroup', 0, 30, 10, 'test_token', {})
 
         assert_that(posts, has_length(1))
         assert_that(posts[0]['id'], equal_to(1))
         mock_get.assert_called_once()
-        assert_that(mock_get.call_args.kwargs['timeout'], equal_to(VK_API_TIMEOUT_SECONDS))
+        assert_that(mock_get.call_args.kwargs['timeout'], equal_to(30))
         mock_metrics.vk_api_requests_total.labels.assert_called_once_with(
             method='wall.get', status='success', vk_group_id='mygroup'
         )
@@ -442,7 +584,7 @@ class TestFetchGroupPosts:
         }
 
         with pytest.raises(VKWallAccessDeniedError):
-            fetch_group_posts('mygroup', 0, 'test_token')
+            fetch_group_posts('mygroup', 0, 30, 10, 'test_token', {})
 
     @pytest.mark.parametrize(
         ('request_error', 'vk_error_type'),
@@ -467,7 +609,7 @@ class TestFetchGroupPosts:
         mock_get.side_effect = request_error
 
         with pytest.raises(VKError) as raised:
-            fetch_group_posts('mygroup', 0, 'test_token')
+            fetch_group_posts('mygroup', 0, 30, 10, 'test_token', {})
 
         assert type(raised.value) is vk_error_type
         assert raised.value.__cause__ is request_error
@@ -489,7 +631,7 @@ class TestFetchGroupPosts:
         }
 
         with pytest.raises(VKAPIError) as raised:
-            fetch_group_posts('mygroup', 0, 'test_token')
+            fetch_group_posts('mygroup', 0, 30, 10, 'test_token', {})
 
         assert raised.value.code == 5
         assert raised.value.message == 'Authorization failed'

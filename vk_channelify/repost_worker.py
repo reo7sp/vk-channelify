@@ -1,5 +1,6 @@
 import asyncio
 import time
+from dataclasses import dataclass
 from threading import Thread
 from typing import Any
 
@@ -8,6 +9,7 @@ import structlog
 import telegram
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
+from telegram.request import HTTPXRequest
 
 from vk_channelify import metrics
 from vk_channelify.models import Channel
@@ -15,6 +17,7 @@ from vk_channelify.models.disabled_channel import DisabledChannel
 from vk_channelify.vk_errors import (
     VKAPIError,
     VKConnectionError,
+    VKError,
     VKRequestError,
     VKTimeoutError,
     VKWallAccessDeniedError,
@@ -23,19 +26,27 @@ from vk_channelify.vk_errors import (
 
 logger = structlog.get_logger(__name__)
 
-VK_API_TIMEOUT_SECONDS = 30
-VK_WALL_PAGE_SIZE = 10
-
 
 def run_worker(
     iteration_delay: int,
+    vk_api_timeout_seconds: int,
+    vk_wall_page_size: int,
     vk_service_code: str,
+    telegram_api_timeout_seconds: int,
     telegram_token: str,
     db_session_maker: sessionmaker[Session],
 ) -> Thread:
     thread = Thread(
         target=run_worker_inside_thread,
-        args=(iteration_delay, vk_service_code, telegram_token, db_session_maker),
+        args=(
+            iteration_delay,
+            vk_api_timeout_seconds,
+            vk_wall_page_size,
+            vk_service_code,
+            telegram_api_timeout_seconds,
+            telegram_token,
+            db_session_maker,
+        ),
         daemon=True,
     )
     thread.start()
@@ -44,7 +55,10 @@ def run_worker(
 
 def run_worker_inside_thread(
     iteration_delay: int,
+    vk_api_timeout_seconds: int,
+    vk_wall_page_size: int,
     vk_service_code: str,
+    telegram_api_timeout_seconds: int,
     telegram_token: str,
     db_session_maker: sessionmaker[Session],
 ) -> None:
@@ -58,7 +72,16 @@ def run_worker_inside_thread(
         try:
             db = db_session_maker()
             with metrics.repost_iteration_duration_seconds.time():
-                asyncio.run(run_worker_iteration(vk_service_code, telegram_token, db))
+                asyncio.run(
+                    run_worker_iteration(
+                        vk_api_timeout_seconds=vk_api_timeout_seconds,
+                        vk_wall_page_size=vk_wall_page_size,
+                        vk_service_code=vk_service_code,
+                        telegram_api_timeout_seconds=telegram_api_timeout_seconds,
+                        telegram_token=telegram_token,
+                        db=db,
+                    )
+                )
         except Exception:
             logger.exception('Repost iteration failed')
             metrics.repost_errors_total.labels(error_type='iteration_failed', channel_id='', vk_group_id='').inc()
@@ -77,17 +100,43 @@ def run_worker_inside_thread(
         time.sleep(iteration_delay)
 
 
-async def run_worker_iteration(vk_service_code: str, telegram_token: str, db: Session) -> None:
-    async with telegram.Bot(telegram_token) as bot:
-        await run_worker_iteration_with_bot(vk_service_code, bot, db)
+async def run_worker_iteration(
+    vk_api_timeout_seconds: int,
+    vk_wall_page_size: int,
+    vk_service_code: str,
+    telegram_api_timeout_seconds: int,
+    telegram_token: str,
+    db: Session,
+) -> None:
+    telegram_request = HTTPXRequest(
+        connect_timeout=telegram_api_timeout_seconds,
+        write_timeout=telegram_api_timeout_seconds,
+        read_timeout=telegram_api_timeout_seconds,
+    )
+    async with telegram.Bot(telegram_token, request=telegram_request) as bot:
+        await run_worker_iteration_with_bot(
+            vk_api_timeout_seconds=vk_api_timeout_seconds,
+            vk_wall_page_size=vk_wall_page_size,
+            vk_service_code=vk_service_code,
+            bot=bot,
+            db=db,
+        )
 
 
-async def run_worker_iteration_with_bot(vk_service_code: str, bot: telegram.Bot, db: Session) -> None:
+async def run_worker_iteration_with_bot(
+    vk_api_timeout_seconds: int,
+    vk_wall_page_size: int,
+    vk_service_code: str,
+    bot: telegram.Bot,
+    db: Session,
+) -> None:
     active_count = db.scalar(select(func.count()).select_from(Channel))
     disabled_count = db.scalar(select(func.count()).select_from(DisabledChannel))
 
     metrics.active_channels_gauge.set(active_count)
     metrics.disabled_channels_gauge.set(disabled_count)
+
+    vk_page_cache: dict[VKWallPageKey, VKWallPage | VKError] = {}
 
     for channel in db.scalars(select(Channel)):
         try:
@@ -96,17 +145,24 @@ async def run_worker_iteration_with_bot(vk_service_code: str, bot: telegram.Bot,
                 'vk_group_id': channel.vk_group_id,
             }
 
-            posts = fetch_group_posts(channel.vk_group_id, channel.last_vk_post_id, vk_service_code)
+            posts = fetch_group_posts(
+                channel.vk_group_id,
+                channel.last_vk_post_id,
+                vk_api_timeout_seconds,
+                vk_wall_page_size,
+                vk_service_code,
+                vk_page_cache,
+            )
             posts_sent = 0
 
-            for post in sorted(posts, key=lambda p: p['id']):
-                if post['id'] <= channel.last_vk_post_id:
+            for p in sorted(posts, key=lambda p: p['id']):
+                if p['id'] <= channel.last_vk_post_id:
                     continue
-                if not is_passing_hashtag_filter(channel.hashtag_filter, post):
+                if not is_passing_hashtag_filter(channel.hashtag_filter, p):
                     continue
 
-                post_url = 'https://vk.ru/wall{}_{}'.format(post['owner_id'], post['id'])
-                text = '{}\n\n{}'.format(post_url, post['text'])
+                post_url = 'https://vk.ru/wall{}_{}'.format(p['owner_id'], p['id'])
+                text = '{}\n\n{}'.format(post_url, p['text'])
                 if len(text) > 4000:
                     text = text[0:4000] + '...'
 
@@ -124,7 +180,7 @@ async def run_worker_iteration_with_bot(vk_service_code: str, bot: telegram.Bot,
                     raise send_error
 
                 try:
-                    channel.last_vk_post_id = post['id']
+                    channel.last_vk_post_id = p['id']
                     db.commit()
                 except:
                     db.rollback()
@@ -191,7 +247,26 @@ async def run_worker_iteration_with_bot(vk_service_code: str, bot: telegram.Bot,
             raise
 
 
-def fetch_group_posts(group: str, last_post_id: int, vk_service_code: str) -> list[dict[str, Any]]:
+@dataclass(frozen=True)
+class VKWallPageKey:
+    group: str
+    offset: int
+
+
+@dataclass
+class VKWallPage:
+    posts: list[dict[str, Any]]
+    related_groups: list[dict[str, Any]]
+
+
+def fetch_group_posts(
+    group: str,
+    last_post_id: int,
+    vk_api_timeout_seconds: int,
+    vk_wall_page_size: int,
+    vk_service_code: str,
+    vk_page_cache: dict[VKWallPageKey, VKWallPage | VKError],
+) -> list[dict[str, Any]]:
     group_id = extract_group_id_if_has(group)
     # Use the numeric ID for club/public addresses. When None, send the address as domain.
     request_owner_id: int | None = -int(group_id) if group_id is not None else None
@@ -202,37 +277,54 @@ def fetch_group_posts(group: str, last_post_id: int, vk_service_code: str) -> li
 
     posts: dict[int, dict[str, Any]] = {}
     offset = 0
+
     while True:
-        wall = _fetch_wall_page(group, request_owner_id, offset, vk_service_code)
+        page_key = VKWallPageKey(group=group, offset=offset)
+
+        if page_key not in vk_page_cache:
+            try:
+                vk_page_cache[page_key] = _fetch_wall_page(
+                    group, request_owner_id, offset, vk_service_code, vk_api_timeout_seconds, vk_wall_page_size
+                )
+            except VKError as error:
+                vk_page_cache[page_key] = error
+
+        page_entry = vk_page_cache[page_key]
+        if isinstance(page_entry, VKError):
+            raise page_entry
+        wall = page_entry
+
         if owner_id is None:
             owner_id = next(
-                (
-                    -int(g['id'])
-                    for g in wall.get('groups', [])
-                    if g.get('screen_name', '').casefold() == group.casefold()
-                ),
+                (-int(g['id']) for g in wall.related_groups if g.get('screen_name', '').casefold() == group.casefold()),
                 None,
             )
             if owner_id is None:
                 raise VKWallIdentificationError(f'Cannot identify VK wall for {group}')
 
-        items = wall['items']
-        own_posts = [post for post in items if post['owner_id'] == owner_id]
-        posts.update((post['id'], post) for post in own_posts if post['id'] > last_post_id)
+        own_posts = [p for p in wall.posts if p['owner_id'] == owner_id]
+        posts.update((p['id'], p) for p in own_posts if p['id'] > last_post_id)
         # Without a saved position, keep the initial import to one page.
-        if last_post_id == 0 or len(items) < VK_WALL_PAGE_SIZE:
+        if last_post_id == 0 or len(wall.posts) < vk_wall_page_size:
             return list(posts.values())
         # A pinned post can be older than the rest of the page.
-        if any(post['id'] <= last_post_id and not post.get('is_pinned') for post in own_posts):
+        if any(p['id'] <= last_post_id and not p.get('is_pinned') for p in own_posts):
             return list(posts.values())
-        offset += len(items)
+        offset += len(wall.posts)
 
 
-def _fetch_wall_page(group: str, owner_id: int | None, offset: int, vk_service_code: str) -> dict[str, Any]:
+def _fetch_wall_page(
+    group: str,
+    owner_id: int | None,
+    offset: int,
+    vk_service_code: str,
+    vk_api_timeout_seconds: int,
+    vk_wall_page_size: int,
+) -> VKWallPage:
     time.sleep(0.35)
 
     params = {
-        'count': VK_WALL_PAGE_SIZE,
+        'count': vk_wall_page_size,
         'offset': offset,
         'extended': 1,
         'access_token': vk_service_code,
@@ -244,7 +336,7 @@ def _fetch_wall_page(group: str, owner_id: int | None, offset: int, vk_service_c
         params['owner_id'] = owner_id
 
     try:
-        r = requests.get('https://api.vk.ru/method/wall.get', params=params, timeout=VK_API_TIMEOUT_SECONDS)
+        r = requests.get('https://api.vk.ru/method/wall.get', params=params, timeout=vk_api_timeout_seconds)
         r.raise_for_status()
         j = r.json()
     except requests.RequestException as e:
@@ -267,7 +359,7 @@ def _fetch_wall_page(group: str, owner_id: int | None, offset: int, vk_service_c
 
     metrics.vk_api_requests_total.labels(method='wall.get', status='success', vk_group_id=group).inc()
 
-    return j['response']
+    return VKWallPage(posts=j['response']['items'], related_groups=j['response'].get('groups', []))
 
 
 def extract_group_id_if_has(group_name: str) -> str | None:

@@ -1,10 +1,11 @@
 # vk-channelify
 
-Пересылает новости из группы ВК в Телеграм канал.
+Пересылает новости из группы VK в канал Telegram.
 
-Предполагается, что 1 канал = 1 группа ВК.
+Предполагается, что 1 канал = 1 группа VK.
 
-Ссылка: [@vk_channelify_bot](https://t.me/vk_channelify_bot)
+Ссылка: [@vk_channelify_bot](https://t.me/vk_channelify_bot).
+
 
 ## Как это работает
 

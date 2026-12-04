@@ -4,11 +4,16 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && 'checks-master-push' || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   checks:
+    name: Checks
     runs-on: ubuntu-latest
 
     steps:
@@ -39,15 +44,65 @@ jobs:
         with:
           source: .
           files: docker-compose.yml
-          targets: migrate,tests
+          targets: app,tests
           load: true
           set: |
-            migrate.tags=vk-channelify-migrate
-            migrate.cache-from=type=gha,scope=migrate
-            migrate.cache-to=type=gha,scope=migrate,mode=max
+            app.tags=vk-channelify-app
+            app.labels.org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            app.labels.org.opencontainers.image.revision=${{ github.sha }}
+            app.cache-from=type=gha,scope=runtime
+            app.cache-to=type=gha,scope=runtime,mode=max
             tests.tags=vk-channelify-tests
             tests.cache-from=type=gha,scope=tests
             tests.cache-to=type=gha,scope=tests,mode=max
 
+      - name: Tag app image for migration tests
+        run: docker image tag vk-channelify-app vk-channelify-migrate
+
       - name: Run integration tests
         run: make test-integration COMPOSE_BUILD=--no-build
+
+      - name: Save tested app image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        shell: bash
+        run: docker image save vk-channelify-app | gzip -1 > runtime-image.tar.gz
+
+      - name: Upload tested app image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: actions/upload-artifact@v7
+        with:
+          name: runtime-image
+          path: runtime-image.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    name: Publish image to GHCR
+    needs: checks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download tested app image
+        uses: actions/download-artifact@v8
+        with:
+          name: runtime-image
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish tested app image
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:latest
+        run: |
+          docker image load --input runtime-image.tar.gz
+          docker image tag vk-channelify-app "$IMAGE"
+          docker image push "$IMAGE"

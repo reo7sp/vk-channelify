@@ -1,5 +1,7 @@
+import json
 import logging
 import re
+import sys
 
 import pytest
 import structlog
@@ -25,9 +27,13 @@ def test_redacts_secrets_from_structured_values() -> None:
     }
 
 
+@pytest.mark.parametrize('interactive', [False, True])
 def test_configures_structlog_and_standard_logging(
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    interactive: bool,
 ) -> None:
+    monkeypatch.setattr(sys.stderr, 'isatty', lambda: interactive)
     root_logger = logging.getLogger()
     original_handlers = root_logger.handlers.copy()
     original_level = root_logger.level
@@ -47,9 +53,22 @@ def test_configures_structlog_and_standard_logging(
         root_logger.setLevel(original_level)
         structlog.reset_defaults()
 
-    assert 'request completed' in output
-    assert 'request failed: <redacted>' in output
-    assert 'structured' in output
-    assert 'standard' in output
     assert 'secret' not in output
     assert re.search(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}', output)
+
+    if interactive:
+        assert not output.lstrip().startswith('{')
+        assert 'request completed' in output
+        assert 'request failed: <redacted>' in output
+        assert 'structured' in output
+        assert 'standard' in output
+        return
+
+    structured, standard = (json.loads(line) for line in output.splitlines())
+    assert structured['event'] == 'request completed'
+    assert structured['logger'] == 'structured'
+    assert structured['level'] == 'info'
+    assert structured['token'] == '<redacted>'
+    assert standard['event'] == 'request failed: <redacted>'
+    assert standard['logger'] == 'standard'
+    assert standard['level'] == 'warning'
